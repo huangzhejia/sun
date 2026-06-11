@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 手势控制 - 高精度太阳系追踪终端</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; color: white; font-family: 'Noto Sans SC', sans-serif; }
+        #three-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        
+        #camera-view {
+            position: absolute; bottom: 24px; right: 24px; width: 280px; height: 210px;
+            background: rgba(0, 0, 0, 0.7); border: 1px solid rgba(255, 255, 255, 0.15);
+            border-radius: 12px; overflow: hidden; z-index: 10; backdrop-filter: blur(10px);
+            transform: scaleX(-1);
+            box-shadow: 0 10px 40px rgba(0,0,0,0.9);
+        }
+        video { display: none; }
+        canvas.output_canvas { width: 100%; height: 100%; object-fit: cover; }
+        
+        /* 全屏幕十字准心画布（用于鼠标/手势光标） */
+        #cursor-canvas {
+            position: absolute; top: 0; left: 0; width: 100vw; height: 100vh;
+            z-index: 20; pointer-events: none;
+        }
+
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; padding: 30px; }
+    </style>
+</head>
+<body>
+
+    <div id="three-container"></div>
+    <canvas id="cursor-canvas"></canvas>
+
+    <div id="ui-layer">
+        <div class="max-w-md bg-black/50 backdrop-blur-lg p-6 rounded-2xl border border-white/10 pointer-events-auto shadow-2xl">
+            <h1 class="text-2xl font-black bg-gradient-to-r from-cyan-400 to-blue-500 bg-clip-text text-transparent">高精度全息导航终端</h1>
+            
+            <div class="mt-5 space-y-4 text-sm text-gray-300">
+                <div class="flex items-start gap-3">
+                    <div class="bg-purple-500/20 text-purple-400 px-2 py-1 rounded border border-purple-500/30 flex-shrink-0">
+                        <i class="w-4 h-4 block bg-purple-400" style="mask: url('data:image/svg+xml;utf8,<svg viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'currentColor\' stroke-width=\'2\'><path d=\'M12 2v20M2 12h20M12 7a5 5 0 1 0 0 10 5 5 0 1 0 0-10z\'/></svg>') center/cover;"></i>
+                    </div>
+                    <p class="leading-relaxed"><strong>食指瞄准</strong>：竖起单根食指，屏幕将出现十字准心，将准心移至目标行星并停留即可锁定。</p>
+                </div>
+                <div class="flex items-start gap-3">
+                    <div class="bg-blue-500/20 text-blue-400 px-2 py-1 rounded border border-blue-500/30 flex-shrink-0">🔄</div>
+                    <p class="leading-relaxed"><strong>单手捏合</strong>：捏合并移动，围绕当前【焦点星体】全方位旋转视角。</p>
+                </div>
+                <div class="flex items-start gap-3">
+                    <div class="bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded border border-emerald-500/30 flex-shrink-0">🔍</div>
+                    <p class="leading-relaxed"><strong>双手拉伸</strong>：双手捏合并改变间距，进行无级放大，观察地表高清细节。</p>
+                </div>
+            </div>
+
+            <div class="mt-6 pt-5 border-t border-white/10 flex items-center justify-between">
+                <span class="text-xs text-gray-400 uppercase tracking-widest font-bold">导航锚点 (Anchor)</span>
+                <span id="focus-text" class="text-xl font-black text-cyan-400 drop-shadow-[0_0_10px_rgba(34,211,238,0.5)]">太阳 (Sun)</span>
+            </div>
+        </div>
+    </div>
+
+    <div id="camera-view">
+        <video class="input_video"></video>
+        <canvas class="output_canvas"></canvas>
+    </div>
+
+    <script>
+        /* ===================================================================
+           1. THREE.JS 渲染引擎 & 高清资产
+           =================================================================== */
+        const container = document.getElementById('three-container');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 5000);
+        
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        // 开启高分屏支持，让贴图更锐利
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); 
+        container.appendChild(renderer.domElement);
+
+        const raycaster = new THREE.Raycaster();
+        const pointer = new THREE.Vector2();
+
+        // 摄像机轨道参数
+        let camRadius = 150, camTheta = Math.PI / 4, camPhi = Math.PI / 3;
+        let targetCamRadius = 150, targetCamTheta = Math.PI / 4, targetCamPhi = Math.PI / 3;
+        
+        let focusTarget = null; 
+        let focusTargetPos = new THREE.Vector3(0, 0, 0); 
+        let focusTargetName = "太阳";
+
+        // 更换为更稳定、更高清的纹理资源
+        const textureLoader = new THREE.TextureLoader();
+        const TEX = {
+            sun: 'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/earth_atmos_2048.jpg', // 借用纹理，后期着色
+            mercury: 'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/moon_1024.jpg',
+            venus: 'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/earth_atmos_2048.jpg',
+            earth: 'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg',
+            mars: 'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/mars_1k_color.jpg',
+            jupiter: 'https://unpkg.com/three-globe/example/img/earth-topology.png', 
+            saturn: 'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/moon_1024.jpg',
+            uranus: 'https://unpkg.com/three-globe/example/img/earth-water.png',
+            neptune: 'https://unpkg.com/three-globe/example/img/earth-water.png'
+        };
+
+        // 星空背景优化
+        const starsGeo = new THREE.BufferGeometry();
+        const starsMat = new THREE.PointsMaterial({color: 0xFFFFFF, size: 1.0, transparent: true, opacity: 0.8});
+        const starsVerts = [];
+        for(let i=0; i<5000; i++) starsVerts.push(THREE.MathUtils.randFloatSpread(2000), THREE.MathUtils.randFloatSpread(2000), THREE.MathUtils.randFloatSpread(2000));
+        starsGeo.setAttribute('position', new THREE.Float32BufferAttribute(starsVerts, 3));
+        scene.add(new THREE.Points(starsGeo, starsMat));
+
+        // 光源优化：增加环境光强度，让暗部细节更清晰
+        scene.add(new THREE.PointLight(0xffffff, 2.5, 1000));
+        scene.add(new THREE.AmbientLight(0x666666));
+
+        // 进一步降低公转速度，方便瞄准
+        const speedMultiplier = 0.1; 
+        const planetsData = [
+            { name: '太阳', radius: 12, distance: 0, speed: 0.002 * speedMultiplier, color: 0xffdd44, isSun: true, tex: TEX.sun },
+            { name: '水星', radius: 0.8, distance: 22, speed: 0.04 * speedMultiplier, color: 0xcccccc, tex: TEX.mercury },
+            { name: '金星', radius: 1.5, distance: 30, speed: 0.015 * speedMultiplier, color: 0xffd085, tex: TEX.venus },
+            { name: '地球', radius: 1.8, distance: 40, speed: 0.01 * speedMultiplier, color: 0xffffff, tex: TEX.earth },
+            { name: '火星', radius: 1.2, distance: 50, speed: 0.008 * speedMultiplier, color: 0xff6644, tex: TEX.mars },
+            { name: '木星', radius: 5.5, distance: 75, speed: 0.005 * speedMultiplier, color: 0xd9a86c, tex: TEX.jupiter },
+            { name: '土星', radius: 4.5, distance: 105, speed: 0.003 * speedMultiplier, color: 0xebd2a9, tex: TEX.saturn, hasRings: true },
+            { name: '天王星', radius: 3.0, distance: 130, speed: 0.002 * speedMultiplier, color: 0x99ffff, tex: TEX.uranus },
+            { name: '海王星', radius: 2.8, distance: 155, speed: 0.001 * speedMultiplier, color: 0x3333ff, tex: TEX.neptune }
+        ];
+
+        const planetMeshes = [];
+        const interactableObjects = []; 
+
+        planetsData.forEach(data => {
+            // 【关键提升】：SphereGeometry 的分段数提升到 128x128，保证无限放大依然圆滑
+            const geometry = new THREE.SphereGeometry(data.radius, 128, 128);
+            let material;
+
+            if (data.isSun) {
+                material = new THREE.MeshBasicMaterial({ color: data.color });
+            } else {
+                material = new THREE.MeshStandardMaterial({ 
+                    color: data.color, 
+                    map: textureLoader.load(data.tex), 
+                    roughness: 0.6, 
+                    metalness: 0.1 
+                });
+            }
+            
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.userData = { name: data.name, baseRadius: data.radius }; 
+            interactableObjects.push(mesh);
+
+            if (data.isSun) {
+                // 太阳发光晕圈
+                const glow = new THREE.Mesh(new THREE.SphereGeometry(data.radius * 1.4, 64, 64), new THREE.MeshBasicMaterial({color: 0xffaa00, transparent: true, opacity: 0.15, blending: THREE.AdditiveBlending}));
+                scene.add(glow);
+                scene.add(mesh);
+                planetMeshes.push({ mesh: mesh, pivot: scene, speed: data.speed, isSun: true });
+            } else {
+                const pivot = new THREE.Object3D();
+                scene.add(pivot);
+                mesh.position.x = data.distance;
+                pivot.add(mesh);
+                planetMeshes.push({ mesh: mesh, pivot: pivot, speed: data.speed });
+
+                // 精细化轨道线
+                const orbit = new THREE.Mesh(new THREE.RingGeometry(data.distance - 0.05, data.distance + 0.05, 256), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.15, side: THREE.DoubleSide }));
+                orbit.rotation.x = Math.PI / 2;
+                scene.add(orbit);
+
+                if (data.hasRings) {
+                    const ring = new THREE.Mesh(new THREE.RingGeometry(data.radius * 1.4, data.radius * 2.2, 128), new THREE.MeshStandardMaterial({ color: 0xebd2a9, transparent: true, opacity: 0.9, side: THREE.DoubleSide }));
+                    ring.rotation.x = Math.PI / 2 - 0.3;
+                    mesh.add(ring);
+                }
+            }
+        });
+
+        const focusTextUI = document.getElementById('focus-text');
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            planetMeshes.forEach(p => {
+                if(!p.isSun) p.pivot.rotation.y += p.speed;
+                p.mesh.rotation.y += p.speed * 8; // 自转稍微调快点展示纹理
+            });
+
+            if (focusTarget) {
+                focusTarget.getWorldPosition(focusTargetPos);
+            } else {
+                focusTargetPos.set(0,0,0);
+            }
+
+            // 摄像机平滑插值 (阻尼感更强)
+            camTheta += (targetCamTheta - camTheta) * 0.06;
+            camPhi += (targetCamPhi - camPhi) * 0.06;
+            camRadius += (targetCamRadius - camRadius) * 0.06;
+
+            camPhi = Math.max(0.01, Math.min(Math.PI - 0.01, camPhi));
+            
+            // 允许放得极近以观察地表纹理（最近距离为星体半径加上一点点缓冲）
+            let minZoom = focusTarget ? focusTarget.userData.baseRadius * 1.5 : 15;
+            camRadius = Math.max(minZoom, Math.min(600, camRadius)); 
+
+            camera.position.x = focusTargetPos.x + camRadius * Math.sin(camPhi) * Math.cos(camTheta);
+            camera.position.z = focusTargetPos.z + camRadius * Math.sin(camPhi) * Math.sin(camTheta);
+            camera.position.y = focusTargetPos.y + camRadius * Math.cos(camPhi);
+            camera.lookAt(focusTargetPos);
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            cursorCanvas.width = window.innerWidth;
+            cursorCanvas.height = window.innerHeight;
+        });
+
+        /* ===================================================================
+           2. MEDIAPIPE AI 追踪 & 全息准心系统
+           =================================================================== */
+        const videoElement = document.querySelector('.input_video');
+        const canvasElement = document.querySelector('.output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        
+        // 全屏光标画布
+        const cursorCanvas = document.getElementById('cursor-canvas');
+        const cursorCtx = cursorCanvas.getContext('2d');
+        cursorCanvas.width = window.innerWidth;
+        cursorCanvas.height = window.innerHeight;
+
+        let lastSinglePinchX = null, lastSinglePinchY = null, lastDoublePinchDist = null;
+        
+        // 平滑光标坐标 (低通滤波)
+        let smoothedCursorX = window.innerWidth / 2;
+        let smoothedCursorY = window.innerHeight / 2;
+
+        function getDistance(p1, p2) { return Math.hypot(p1.x - p2.x, p1.y - p2.y); }
+        function isPinching(landmarks) { return getDistance(landmarks[4], landmarks[8]) < 0.06; }
+        
+        function isPointing(landmarks) {
+            const indexTip = landmarks[8].y, indexPIP = landmarks[6].y;
+            const middleFolded = landmarks[12].y > landmarks[10].y;
+            const ringFolded = landmarks[16].y > landmarks[14].y;
+            const pinkyFolded = landmarks[20].y > landmarks[18].y;
+            return (indexTip < indexPIP) && middleFolded && ringFolded && pinkyFolded;
+        }
+
+        function drawHUDText(ctx, text, color, yOffset) {
+            ctx.save();
+            ctx.translate(canvasElement.width, 0); ctx.scale(-1, 1); 
+            ctx.font = "bold 16px 'Noto Sans SC', sans-serif";
+            ctx.fillStyle = color;
+            ctx.shadowColor = "black"; ctx.shadowBlur = 4;
+            ctx.fillText(text, 15, yOffset);
+            ctx.restore();
+        }
+
+        // 绘制高科技十字准心
+        function drawCrosshair(x, y, isTargeting) {
+            cursorCtx.clearRect(0, 0, cursorCanvas.width, cursorCanvas.height);
+            if(x === 0 && y === 0) return; // 隐藏光标
+            
+            cursorCtx.save();
+            cursorCtx.translate(x, y);
+            
+            // 外圈发光
+            cursorCtx.beginPath();
+            cursorCtx.arc(0, 0, 20, 0, 2 * Math.PI);
+            cursorCtx.strokeStyle = isTargeting ? "rgba(168, 85, 247, 0.8)" : "rgba(255, 255, 255, 0.3)";
+            cursorCtx.lineWidth = 2;
+            cursorCtx.shadowColor = isTargeting ? "#a855f7" : "#ffffff";
+            cursorCtx.shadowBlur = 10;
+            cursorCtx.stroke();
+
+            // 十字线
+            cursorCtx.beginPath();
+            const len = 10;
+            cursorCtx.moveTo(-len, 0); cursorCtx.lineTo(len, 0);
+            cursorCtx.moveTo(0, -len); cursorCtx.lineTo(0, len);
+            cursorCtx.strokeStyle = isTargeting ? "#d8b4fe" : "#ffffff";
+            cursorCtx.lineWidth = 2;
+            cursorCtx.stroke();
+
+            // 中心点
+            cursorCtx.beginPath();
+            cursorCtx.arc(0, 0, 3, 0, 2 * Math.PI);
+            cursorCtx.fillStyle = isTargeting ? "#a855f7" : "#ffffff";
+            cursorCtx.fill();
+
+            cursorCtx.restore();
+        }
+
+        function onResults(results) {
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            const handsCount = results.multiHandLandmarks ? results.multiHandLandmarks.length : 0;
+            let gestureState = "扫描中...";
+            let gestureColor = "#aaaaaa";
+            let pointingRawX = 0, pointingRawY = 0;
+            let isTargetingHit = false;
+
+            if (handsCount === 1) {
+                const landmarks = results.multiHandLandmarks[0];
+                drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#ffffff', lineWidth: 1});
+                drawLandmarks(canvasCtx, landmarks, {color: '#3b82f6', lineWidth: 1, radius: 2});
+                
+                lastDoublePinchDist = null;
+
+                if (isPointing(landmarks) && !isPinching(landmarks)) {
+                    gestureState = "🎯 激光锁定中";
+                    gestureColor = "#a855f7"; 
+                    
+                    // 获取指尖在屏幕上的坐标 (注意 X 轴由于镜像需要反转)
+                    pointingRawX = (1 - landmarks[8].x) * cursorCanvas.width;
+                    pointingRawY = landmarks[8].y * cursorCanvas.height;
+
+                    // 三维射线检测
+                    pointer.x = -((landmarks[8].x * 2) - 1); 
+                    pointer.y = -((landmarks[8].y * 2) - 1);
+                    
+                    raycaster.setFromCamera(pointer, camera);
+                    const intersects = raycaster.intersectObjects(interactableObjects);
+                    
+                    if (intersects.length > 0) {
+                        isTargetingHit = true;
+                        const hitPlanet = intersects[0].object;
+                        if (focusTarget !== hitPlanet) {
+                            focusTarget = hitPlanet;
+                            focusTargetName = hitPlanet.userData.name;
+                            focusTextUI.innerText = focusTargetName;
+                            // 动态调整视角缓冲
+                            targetCamRadius = hitPlanet.userData.baseRadius * 5;
+                        }
+                    }
+                } 
+                else if (isPinching(landmarks)) {
+                    gestureState = "🔄 轨道平移旋转";
+                    gestureColor = "#3b82f6"; 
+                    pointingRawX = 0; // 关闭十字准心
+                    
+                    const cx = (landmarks[4].x + landmarks[8].x)/2;
+                    const cy = (landmarks[4].y + landmarks[8].y)/2;
+
+                    if (lastSinglePinchX !== null) {
+                        targetCamTheta -= (cx - lastSinglePinchX) * 2.5; 
+                        targetCamPhi -= (cy - lastSinglePinchY) * 2.5; 
+                    }
+                    lastSinglePinchX = cx; lastSinglePinchY = cy;
+                } 
+                else {
+                    gestureState = "🖐️ 待命";
+                    gestureColor = "#ffffff";
+                    lastSinglePinchX = null;
+                    pointingRawX = 0; 
+                }
+            } 
+            else if (handsCount === 2) {
+                const h1 = results.multiHandLandmarks[0], h2 = results.multiHandLandmarks[1];
+                drawConnectors(canvasCtx, h1, HAND_CONNECTIONS, {color: '#10b981', lineWidth: 1});
+                drawConnectors(canvasCtx, h2, HAND_CONNECTIONS, {color: '#10b981', lineWidth: 1});
+                lastSinglePinchX = null; pointingRawX = 0;
+
+                if (isPinching(h1) && isPinching(h2)) {
+                    gestureState = "🔍 光学变焦缩放";
+                    gestureColor = "#10b981"; 
+
+                    const c1 = {x: (h1[4].x+h1[8].x)/2, y: (h1[4].y+h1[8].y)/2};
+                    const c2 = {x: (h2[4].x+h2[8].x)/2, y: (h2[4].y+h2[8].y)/2};
+                    const dist = getDistance(c1, c2);
+
+                    if (lastDoublePinchDist !== null) {
+                        // 缩放增益放大，让推拉镜头更顺畅
+                        targetCamRadius -= (dist - lastDoublePinchDist) * 400.0; 
+                    }
+                    lastDoublePinchDist = dist;
+                } else {
+                    gestureState = "👐 双手待命";
+                    gestureColor = "#ffffff";
+                    lastDoublePinchDist = null;
+                }
+            } else {
+                pointingRawX = 0;
+            }
+
+            // 平滑过滤光标坐标，消除手部抖动
+            if (pointingRawX !== 0) {
+                smoothedCursorX += (pointingRawX - smoothedCursorX) * 0.2;
+                smoothedCursorY += (pointingRawY - smoothedCursorY) * 0.2;
+                drawCrosshair(smoothedCursorX, smoothedCursorY, isTargetingHit);
+            } else {
+                drawCrosshair(0, 0, false);
+            }
+
+            drawHUDText(canvasCtx, `[指令] ${gestureState}`, gestureColor, 30);
+            drawHUDText(canvasCtx, `[焦点] ${focusTargetName}`, "#22d3ee", 60); 
+
+            canvasCtx.restore();
+        }
+
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+        hands.onResults(onResults);
+
+        const cameraObj = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); }, width: 640, height: 480
+        });
+        cameraObj.start();
+    </script>
+</body>
+</html>
